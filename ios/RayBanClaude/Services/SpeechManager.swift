@@ -63,12 +63,13 @@ final class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var completion: (() -> Void)?
 
-    /// Plays in the existing voice chat session – no switching to `.playback`
-    /// (that broke the Bluetooth route on the glasses).
+    /// Plays in the existing `.playAndRecord` session – no switching to `.playback`
+    /// (that broke the Bluetooth route on the glasses). The voice-quality setting decides
+    /// whether playback uses call audio (Standard) or A2DP (high quality).
     func play(data: Data, completion: @escaping () -> Void) {
         stop()
         do {
-            try AudioSessionManager.shared.configureForVoiceChat()
+            try AudioSessionManager.shared.beginPlayback()
             let player = try AVAudioPlayer(data: data)
             player.delegate = self
             self.player = player
@@ -146,6 +147,11 @@ final class SpeechManager: NSObject, ObservableObject {
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId: String = ElevenLabsVoice.allVoices[0].id
     private let appleSynthesizer = AVSpeechSynthesizer()
+    private var voiceEngine: VoiceEngine = .apple
+    private var kokoroVoice: String = KokoroVoiceOption.defaultId
+    private var kokoroSpeed: Double = 1.0
+    /// Every answer gets a number – a cancelled answer must not play its remaining parts
+    private var speechGeneration = 0
 
     private var silenceTimer: Timer?
     private var noSpeechTimer: Timer?
@@ -187,6 +193,16 @@ final class SpeechManager: NSObject, ObservableObject {
     func configureElevenLabs(apiKey: String, voiceId: String) {
         elevenLabsClient = apiKey.isEmpty ? nil : ElevenLabsTTSClient(apiKey: apiKey)
         elevenLabsVoiceId = voiceId
+    }
+
+    func configureVoice(engine: VoiceEngine, kokoroVoice: String, kokoroSpeed: Double) {
+        voiceEngine = engine
+        self.kokoroVoice = kokoroVoice
+        self.kokoroSpeed = kokoroSpeed
+        // Load the downloaded model in the background so the first answer doesn't wait for it
+        if engine == .kokoro, KokoroSpeech.supports(languageCode: languageCode), KokoroSpeech.shared.isDownloaded {
+            Task { await KokoroSpeech.shared.load(voice: kokoroVoice) }
+        }
     }
 
     func setPauseThreshold(_ threshold: TimeInterval) {
@@ -418,23 +434,79 @@ final class SpeechManager: NSObject, ObservableObject {
 
     // MARK: Speaking
 
-    /// Local speech output: ElevenLabs (if key set), otherwise the free iPhone voice.
+    /// Local speech output with the engine chosen in Settings. Kokoro and ElevenLabs fall back
+    /// to the free iPhone voice if they are not available or fail.
     func speak(_ text: String) {
         stopSpeaking()
         isSpeaking = true
-        if let client = elevenLabsClient {
+        let generation = speechGeneration
+        switch voiceEngine {
+        case .elevenLabs:
+            guard let client = elevenLabsClient else {
+                speakWithApple(text)
+                return
+            }
             Task {
                 do {
                     let audio = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
-                    guard isSpeaking else { return }
-                    AudioDataPlayer.shared.play(data: audio) { [weak self] in self?.finishSpeaking() }
+                    guard isCurrent(generation) else { return }
+                    play(audio)
                 } catch {
-                    guard isSpeaking else { return }
+                    guard isCurrent(generation) else { return }
                     speakWithApple(text)
                 }
             }
-        } else {
+        case .kokoro where KokoroSpeech.supports(languageCode: languageCode):
+            speakWithKokoro(text, generation: generation)
+        case .kokoro, .apple:
             speakWithApple(text)
+        }
+    }
+
+    /// Kokoro: the first sentence plays as soon as it is ready, the rest is synthesized meanwhile.
+    private func speakWithKokoro(_ text: String, generation: Int) {
+        let kokoro = KokoroSpeech.shared
+        guard kokoro.isReady else {
+            // Not downloaded, still downloading or still loading → Apple voice for this answer
+            if kokoro.isDownloaded { Task { await kokoro.load(voice: kokoroVoice) } }
+            speakWithApple(text)
+            return
+        }
+        let parts = KokoroSpeech.splitFirstSentence(text)
+        let voice = kokoroVoice
+        let speed = kokoroSpeed
+        Task {
+            let first: Data
+            do {
+                first = try await kokoro.synthesize(parts.first, voice: voice, speed: speed)
+            } catch {
+                print("[Speech] Kokoro failed: \(error)")
+                guard isCurrent(generation) else { return }
+                onVoiceNote?("Kokoro voice failed – using the Apple voice")
+                speakWithApple(text)
+                return
+            }
+            guard isCurrent(generation) else { return }
+            // Start the rest right away – it is ready (or nearly) when the first sentence ends
+            let rest: Task<Data?, Never>? = parts.rest.map { restText in
+                Task { try? await kokoro.synthesize(restText, voice: voice, speed: speed) }
+            }
+            play(first) { [weak self] in
+                guard let self, self.isCurrent(generation) else { return }
+                guard let rest, let restText = parts.rest else {
+                    self.finishSpeaking()
+                    return
+                }
+                Task {
+                    let audio = await rest.value
+                    guard self.isCurrent(generation) else { return }
+                    if let audio {
+                        self.play(audio)
+                    } else {
+                        self.speakWithApple(restText)
+                    }
+                }
+            }
         }
     }
 
@@ -442,46 +514,81 @@ final class SpeechManager: NSObject, ObservableObject {
     func playAudioData(_ data: Data) {
         stopSpeaking()
         isSpeaking = true
-        AudioDataPlayer.shared.play(data: data) { [weak self] in self?.finishSpeaking() }
+        play(data)
     }
 
     /// Play audio generated by the PC (channel mode, with token header).
     func playRemoteAudio(request: URLRequest, fallbackText: String) {
         stopSpeaking()
         isSpeaking = true
+        let generation = speechGeneration
         Task {
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-                guard isSpeaking else { return }
-                AudioDataPlayer.shared.play(data: data) { [weak self] in self?.finishSpeaking() }
+                guard isCurrent(generation) else { return }
+                play(data)
             } catch {
                 print("[Speech] Audio from the PC could not be played (\(error.localizedDescription)) – iPhone voice")
                 onVoiceNote?("Voice audio from the PC failed (\(error.localizedDescription)) – using the iPhone voice")
-                guard isSpeaking else { return }
+                guard isCurrent(generation) else { return }
                 speakWithApple(fallbackText)
             }
         }
     }
 
     func stopSpeaking() {
+        speechGeneration += 1
         AudioDataPlayer.shared.stop()
         if appleSynthesizer.isSpeaking { appleSynthesizer.stopSpeaking(at: .immediate) }
         isSpeaking = false
+        AudioSessionManager.shared.endPlayback()
+    }
+
+    private func isCurrent(_ generation: Int) -> Bool {
+        isSpeaking && generation == speechGeneration
     }
 
     private func finishSpeaking() {
         guard isSpeaking else { return }
         isSpeaking = false
+        AudioSessionManager.shared.endPlayback()
         onSpeechFinished?()
     }
 
+    /// All synthesized audio goes through `AudioDataPlayer`, so the voice-quality setting applies.
+    /// - Parameter next: what happens after this piece (default: speaking is finished)
+    private func play(_ audio: Data, next: (() -> Void)? = nil) {
+        prepareOutput()
+        AudioDataPlayer.shared.play(data: audio) { [weak self] in
+            if let next { next() } else { self?.finishSpeaking() }
+        }
+    }
+
     private func speakWithApple(_ text: String) {
-        try? AudioSessionManager.shared.configureForVoiceChat()
+        prepareOutput()
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = Self.bestVoice(for: languageCode)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         appleSynthesizer.speak(utterance)
+    }
+
+    /// Experimental voice quality: release the glasses microphone and switch to A2DP before playback.
+    /// If that fails, fall back to Standard for the rest of the app session.
+    private func prepareOutput() {
+        let audio = AudioSessionManager.shared
+        do {
+            if audio.quality == .highQualityWhileSpeaking, !audio.whileSpeakingDisabled, !audio.isInPlaybackSetup,
+               !audio.glassesSessionOpen {
+                releaseMicrophone() // listening is paused anyway; it restarts after the answer
+            }
+            try audio.beginPlayback()
+        } catch {
+            print("[Audio] High-quality playback setup failed: \(error)")
+            audio.disableWhileSpeaking()
+            try? audio.configureForVoiceChat()
+            onVoiceNote?("High-quality voice failed – back to Standard voice quality for now")
+        }
     }
 
     /// Best installed voice for the language (Premium > Enhanced > Standard)

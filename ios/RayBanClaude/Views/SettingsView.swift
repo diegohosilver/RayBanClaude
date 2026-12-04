@@ -4,6 +4,7 @@ struct SettingsView: View {
     @ObservedObject var viewModel: SessionViewModel
     @ObservedObject var rayBanManager: RayBanManager
     @ObservedObject var modeManager: ModeManager
+    @ObservedObject private var kokoro = KokoroSpeech.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var portText = ""
@@ -25,6 +26,7 @@ struct SettingsView: View {
                     cameraSection
                     rayBanSection
                     voiceSection
+                    voiceEngineSection
                     aboutSection
                 }
                 .hudSection()
@@ -170,14 +172,24 @@ struct SettingsView: View {
                 Toggle("Automatic when the PC is unreachable", isOn: $viewModel.config.directFallback)
             }
             Toggle("Web search (weather, opening hours …)", isOn: $viewModel.config.webSearchEnabled)
+            LabeledContent("This session", value: sessionCostText)
             if let url = URL(string: "https://console.anthropic.com/settings/keys") {
                 Link(destination: url) { Label("Create an API key at Anthropic", systemImage: "key") }
             }
         } header: {
             HUDLabel("No PC (on the go)")
         } footer: {
-            Text("Costs per question – with Claude Opus 5.5 usually 1–3 cents, Sonnet about half, Haiku a fraction; each web search about 1 cent. Your Claude subscription does not apply here – on the go it only works through your subscription with Tailscale (see above). PC tools (email, files) are not available without the PC – timers, calls, navigation and photos are. The key is stored only in this iPhone's Keychain.")
+            Text("Costs per question – with Claude Haiku 5.5 a fraction of a cent, Sonnet about 20 times that, Opus 5.5 usually 1–3 cents; each web search about 1 cent. \"This session\" is an estimate from the token counts Claude reports; \"New\" resets it. Your Claude subscription does not apply here – on the go it only works through your subscription with Tailscale (see above). PC tools (email, files) are not available without the PC – timers, calls, navigation and photos are. The key is stored only in this iPhone's Keychain.")
         }
+    }
+
+    private var sessionCostText: String {
+        let questions = viewModel.sessionQuestions
+        let count = "\(questions) question\(questions == 1 ? "" : "s")"
+        guard let cost = viewModel.sessionUsage.estimatedCost(model: viewModel.sessionModel) else {
+            return "\(count) · price unknown for this model"
+        }
+        return "\(count) · about $\(String(format: "%.2f", cost))"
     }
 
     // MARK: - Memory
@@ -339,18 +351,8 @@ struct SettingsView: View {
             Toggle("Keep listening when the iPhone is locked", isOn: $viewModel.config.listenWhenLocked)
             Toggle("Keep display on while the app is open", isOn: $viewModel.config.keepScreenOn)
 
-            if viewModel.config.connectionMode != .channel {
-                LabeledContent("ElevenLabs key") {
-                    SecureField("optional", text: $viewModel.config.elevenLabsAPIKey)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                if !viewModel.config.elevenLabsAPIKey.isEmpty {
-                    Picker("Voice", selection: $viewModel.config.elevenLabsVoiceId) {
-                        ForEach(ElevenLabsVoice.allVoices) { Text("\($0.name) – \($0.description)").tag($0.id) }
-                    }
-                }
+            Picker("Voice quality", selection: $viewModel.config.voiceQuality) {
+                ForEach(VoiceQuality.allCases) { Text($0.label).tag($0) }
             }
         } header: {
             HUDLabel("Language & Voice")
@@ -358,9 +360,96 @@ struct SettingsView: View {
             Text((viewModel.config.wakeWordEnabled
                   ? "With the wake word the app listens hands-free – like Meta AI, even with the iPhone locked in your pocket (the orange microphone dot then appears at the top right). Say \"Hey Claude\" or \"Claudi\" and then your question. Recognition runs only on the iPhone. "
                   : "")
-                 + (viewModel.config.connectionMode == .channel
-                 ? "The default is the free iPhone voice. You set an ElevenLabs voice in the PC dashboard. Tip: under iOS Settings → Accessibility → Spoken Content → Voices, download a \"Premium\" voice – it sounds much more natural."
-                 : "Without an ElevenLabs key the free iPhone voice is used."))
+                 + viewModel.config.voiceQuality.footer)
+        }
+    }
+
+    // MARK: - Voice engine
+
+    private var voiceEngineSection: some View {
+        Section {
+            Picker("Voice engine", selection: $viewModel.config.voiceEngine) {
+                ForEach(VoiceEngine.allCases) { Text($0.label).tag($0) }
+            }
+            switch viewModel.config.voiceEngine {
+            case .kokoro: kokoroRows
+            case .apple: EmptyView()
+            case .elevenLabs: elevenLabsRows
+            }
+        } header: {
+            HUDLabel("Voice")
+        } footer: {
+            Text(voiceEngineFooter)
+        }
+    }
+
+    @ViewBuilder
+    private var kokoroRows: some View {
+        LabeledContent("Model", value: kokoro.state.label)
+        if case .downloading(let fraction) = kokoro.state {
+            ProgressView(value: fraction)
+        }
+        switch kokoro.state {
+        case .notDownloaded:
+            Button {
+                kokoro.download(voice: viewModel.config.kokoroVoice)
+            } label: {
+                Label("Download voice (about 100 MB, once)", systemImage: "arrow.down.circle")
+            }
+        case .failed where !kokoro.isDownloaded:
+            Button {
+                kokoro.download(voice: viewModel.config.kokoroVoice)
+            } label: {
+                Label("Try the download again", systemImage: "arrow.clockwise")
+            }
+        default:
+            EmptyView()
+        }
+        Picker("Kokoro voice", selection: $viewModel.config.kokoroVoice) {
+            ForEach(KokoroVoiceOption.all) { Text($0.name).tag($0.id) }
+        }
+        VStack(alignment: .leading) {
+            LabeledContent("Speed", value: String(format: "%.2fx", viewModel.config.kokoroSpeed))
+            Slider(value: $viewModel.config.kokoroSpeed, in: KokoroVoiceOption.speedRange, step: 0.05)
+        }
+        if kokoro.isDownloaded {
+            Button("Delete downloaded voice", role: .destructive) {
+                Task { await kokoro.deleteModel() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var elevenLabsRows: some View {
+        if viewModel.config.connectionMode == .channel {
+            Text("In PC mode you set the ElevenLabs voice in the PC dashboard.")
+                .font(.caption).foregroundStyle(Color.hudMuted)
+        } else {
+            LabeledContent("ElevenLabs key") {
+                SecureField("required", text: $viewModel.config.elevenLabsAPIKey)
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            if !viewModel.config.elevenLabsAPIKey.isEmpty {
+                Picker("Voice", selection: $viewModel.config.elevenLabsVoiceId) {
+                    ForEach(ElevenLabsVoice.allVoices) { Text("\($0.name) – \($0.description)").tag($0.id) }
+                }
+            }
+        }
+    }
+
+    private var voiceEngineFooter: String {
+        let appleTip = "To make the Apple voice sound much better, download a \"Premium\" voice: iOS Settings → Accessibility → Spoken Content → Voices → your language."
+        switch viewModel.config.voiceEngine {
+        case .kokoro:
+            let language = KokoroSpeech.supports(languageCode: viewModel.config.speechLanguage)
+                ? "" : " Kokoro only speaks English – with your current language the Apple voice is used."
+            return "Kokoro is a natural-sounding voice that runs on the iPhone itself – free and offline once downloaded. Until it is downloaded, or if it fails, the Apple voice speaks instead." + language
+        case .apple:
+            return "The built-in iPhone voice – free and offline. " + appleTip
+        case .elevenLabs:
+            return "ElevenLabs voices sound very natural but cost per character (your own ElevenLabs key). Without a key, or if it fails, the Apple voice is used."
         }
     }
 

@@ -57,6 +57,11 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var pendingPermission: PermissionRequest?
 
     @Published var codeToast: DetectedCode?
+    /// No PC: questions and tokens since the app started or the last "New" (for the cost line in Settings)
+    @Published private(set) var sessionQuestions = 0
+    @Published private(set) var sessionUsage = DirectClaudeClient.Usage()
+    /// Model the session cost is estimated for (the last one used)
+    @Published private(set) var sessionModel = DirectClaudeClient.defaultModel
 
     let modeManager = ModeManager()
     let bridge: ClaudeBridge
@@ -88,6 +93,8 @@ final class SessionViewModel: ObservableObject {
     private let followUpTimeout: TimeInterval = 8
     /// After the double tap, wait this long for the question (as after "Hey Claude")
     private let gestureListenTimeout: TimeInterval = 7
+    /// Glasses errors this soon after an audio switch count as caused by the experimental voice quality
+    private let audioSwitchBlameWindow: TimeInterval = 20
     /// Question for the capture button – `VisionIntent` recognizes from it that a photo is needed
     static let gesturePhotoQuestion = "What do you see?"
 
@@ -141,11 +148,36 @@ final class SessionViewModel: ObservableObject {
         speechManager.setLanguage(config.speechLanguage)
         speechManager.setPauseThreshold(config.speechPauseThreshold)
         speechManager.configureElevenLabs(apiKey: config.elevenLabsAPIKey, voiceId: config.elevenLabsVoiceId)
+        speechManager.configureVoice(engine: config.voiceEngine, kokoroVoice: config.kokoroVoice, kokoroSpeed: config.kokoroSpeed)
+        applyVoiceQuality()
         speechManager.wakeWordEnabled = config.wakeWordEnabled
         phoneActions.memory = config.memoryEnabled ? memory : nil
         cameraManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
         rayBanManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
         rayBanManager.gesturesEnabled = config.glassesGestures
+    }
+
+    /// Voice quality changed in Settings: apply it now if the microphone is already running
+    /// (otherwise it applies the next time the app listens or speaks).
+    private func applyVoiceQuality() {
+        let audio = AudioSessionManager.shared
+        guard audio.quality != config.voiceQuality else { return }
+        audio.quality = config.voiceQuality
+        if speechManager.isListening && !speechManager.isSpeaking {
+            try? audio.configureForVoiceChat() // the recording restarts itself with the new route
+        }
+    }
+
+    /// Experimental voice quality: if the glasses report a problem shortly after an audio switch,
+    /// go back to Standard for this app session and say so in the transcript.
+    private func watchForAudioSwitchProblems(_ status: FrameSourceStatus) {
+        guard case .error(let message) = status, !message.hasPrefix("Paused") else { return }
+        let audio = AudioSessionManager.shared
+        guard audio.quality == .highQualityWhileSpeaking, !audio.whileSpeakingDisabled,
+              Date().timeIntervalSince(audio.lastReconfiguration) < audioSwitchBlameWindow else { return }
+        audio.disableWhileSpeaking()
+        transcript.append(TranscriptMessage(role: .system,
+            text: "🔈 Glasses problem after switching to high-quality voice – using Standard voice quality until the app restarts"))
     }
 
     private func setupBindings() {
@@ -157,6 +189,11 @@ final class SessionViewModel: ObservableObject {
 
         bridge.$state
             .sink { [weak self] state in self?.bridgeStateChanged(state) }
+            .store(in: &cancellables)
+
+        rayBanManager.$connectionStatus
+            .removeDuplicates()
+            .sink { [weak self] status in self?.watchForAudioSwitchProblems(status) }
             .store(in: &cancellables)
 
         bridge.$isRemote
@@ -293,7 +330,16 @@ final class SessionViewModel: ObservableObject {
             // canTalk instead of isConnected – otherwise there was never a follow-up without a PC (direct)
             if self.config.autoListen && self.canTalk {
                 // Wait briefly for a follow-up – with the wake word, return to standby afterwards
-                self.startListening(noSpeechTimeout: self.config.wakeWordEnabled ? self.followUpTimeout : nil)
+                let timeout = self.config.wakeWordEnabled ? self.followUpTimeout : nil
+                if AudioSessionManager.shared.needsSettleDelay {
+                    // Experimental voice quality just switched back to the glasses mic – give the route a moment
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        guard let self, self.state == .speaking, !self.speechManager.isSpeaking else { return }
+                        self.startListening(noSpeechTimeout: timeout)
+                    }
+                } else {
+                    self.startListening(noSpeechTimeout: timeout)
+                }
             } else {
                 self.goIdle()
             }
@@ -667,6 +713,9 @@ final class SessionViewModel: ObservableObject {
                     ?? DirectClaudeClient.ToolOutput(text: "App not available", isError: true)
             }
             transcript.append(TranscriptMessage(role: .assistant, text: answer.text, toolCalls: answer.toolsUsed))
+            sessionQuestions += 1
+            sessionUsage.add(answer.usage)
+            sessionModel = config.directModel
             finishProcessing()
             speak(answer.text, audioPath: nil)
         } catch {
@@ -899,6 +948,8 @@ final class SessionViewModel: ObservableObject {
         transcript.removeAll()
         bridge.resetConversation()
         directClient.reset()
+        sessionQuestions = 0
+        sessionUsage = DirectClaudeClient.Usage()
         lastGatewayMode = nil
         gatewayMemorySent = false
         errorMessage = nil

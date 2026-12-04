@@ -22,7 +22,13 @@ New in 2.1.0 (from the branches of 20.10., merged into `main` on 24.10.):
 - **Glasses gestures** (from `claude/reverent-moore-d93bfa`, Meta's experimental module `MWDATInputs`): double-tap on the touchpad = Claude listens right away, Capture button short press = photo + "What do you see?", Back = cancel. With gestures the glasses session stays open, the camera is added per photo and turns off again 15 s later. Switch *Settings → Ray-Ban Meta → Gestures (experimental)*, **off by default** – then as before: session only for the photo.
 - Both branches merged (conflict in `SettingsView.swift` resolved), iOS build green without warnings, simulator smoke test green.
 
+New in 2.2.0 (branch `upgrade-voice-audio`, 03.12.):
+- **Voice quality** (*Settings → Language & Voice*): Standard (default, unchanged: HFP call audio), "High quality, iPhone mic" (A2DP to the glasses, mode `.default`, iPhone mic listens), "High quality while speaking" (experimental: HFP for listening, A2DP only during playback; never while a glasses session is open; falls back to Standard for the app session on a setup error or a glasses error within 20 s of a switch). Logic in `AudioSessionManager` (`beginPlayback`/`endPlayback`).
+- **Voice engine** (*Settings → Voice*): Kokoro-82M on-device via FluidAudio 0.18.5 (`KokoroSpeech.swift`; model ~100 MB downloaded on demand into Application Support, first sentence plays while the rest is synthesized, English only, falls back to the Apple voice), Apple voice, ElevenLabs. Users with a stored ElevenLabs key keep ElevenLabs. Microsoft edge-tts voices deliberately **not** built: the endpoint now needs an obfuscated client token (edge-tts `drm.py`), i.e. circumventing Microsoft's access control.
+- **Cheaper direct mode**: default model Haiku 5.5, `max_tokens` 2048 (4096 after tool results; thinking counts against it), photos 1024 px / JPEG 0.7 (take_photo results too), fresh history after 4 questions or 2 with a photo, session cost line in *Settings → No PC* (reset by "New").
+
 ## Done recently
+- 2026-12-03: Version 2.2.0 (branch `upgrade-voice-audio`): voice quality modes, Kokoro voice, lower API cost. Not tested on hardware.
 - 2026-10-24: Version 2.1.0 on `main`: iPhone app in Jarvis look + glasses gestures (off by default); handover from the local chats (18.–20.10.) incorporated.
 - 2026-10-24: Cloud start hook (Philip's skills in cloud sessions).
 - 2026-10-20: Gestures (double-tap, Capture button) and iPhone app in Jarvis look built on separate branches, builds green.
@@ -30,6 +36,7 @@ New in 2.1.0 (from the branches of 20.10., merged into `main` on 24.10.):
 - 2026-10-18: Import as RayBan Claude, security holes fixed, Windows support, Meta DAT 1.0.1, German.
 
 ## Open / next steps
+- Test 2.2.0 on hardware: the voice-quality modes with the glasses (does the camera still work in "High quality, iPhone mic"? does "while speaking" break the DAT session?), Kokoro download/latency/stability (FluidAudio warns of an Apple BNNS crash in long Kokoro sessions on iOS 26.4+, issue #889), small print at 1024 px. Then decide the defaults.
 - **None of this has been tested on real hardware (glasses + iPhone)** – the most important open point; background listening is also untested.
 - Test gestures on real glasses (Settings → Ray-Ban Meta → Gestures): Does the Capture button arrive while the camera is running? Do the glasses additionally take a photo of their own? Does the open session block Meta AI? Then decide whether they should be on by default.
 - Publish release v2.1.0 on GitHub (not possible from the cloud session – `gh` has no login there); the workflows then attach Setup.exe and .ipa themselves.

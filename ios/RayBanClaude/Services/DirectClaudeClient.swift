@@ -19,6 +19,61 @@ final class DirectClaudeClient {
     struct Answer {
         let text: String
         let toolsUsed: [String]
+        /// Tokens of all API rounds for this question (for the cost estimate in Settings)
+        var usage = Usage()
+    }
+
+    /// Token counts from the `usage` block of the API responses.
+    struct Usage {
+        var inputTokens = 0
+        var outputTokens = 0
+        var cacheReadTokens = 0
+        var cacheWriteTokens = 0
+        var webSearches = 0
+
+        mutating func add(_ json: [String: Any]?) {
+            guard let json else { return }
+            inputTokens += json["input_tokens"] as? Int ?? 0
+            outputTokens += json["output_tokens"] as? Int ?? 0
+            cacheReadTokens += json["cache_read_input_tokens"] as? Int ?? 0
+            cacheWriteTokens += json["cache_creation_input_tokens"] as? Int ?? 0
+            let server = json["server_tool_use"] as? [String: Any]
+            webSearches += server?["web_search_requests"] as? Int ?? 0
+        }
+
+        mutating func add(_ other: Usage) {
+            inputTokens += other.inputTokens
+            outputTokens += other.outputTokens
+            cacheReadTokens += other.cacheReadTokens
+            cacheWriteTokens += other.cacheWriteTokens
+            webSearches += other.webSearches
+        }
+
+        /// Estimated cost in US dollars, nil if no price is known for the model.
+        func estimatedCost(model: String) -> Double? {
+            guard let price = Price.table[model] else { return nil }
+            let perToken = 1.0 / 1_000_000
+            return Double(inputTokens) * price.input * perToken
+                + Double(outputTokens) * price.output * perToken
+                + Double(cacheReadTokens) * price.cacheRead * perToken
+                + Double(cacheWriteTokens) * price.cacheWrite * perToken
+                + Double(webSearches) * Price.webSearch
+        }
+    }
+
+    /// US dollars per million tokens. Cache writes (5-minute cache) cost 1.25x the input price.
+    struct Price {
+        let input: Double
+        let output: Double
+        let cacheRead: Double
+        var cacheWrite: Double { input * 1.25 }
+
+        static let webSearch = 0.01
+        static let table: [String: Price] = [
+            "claude-haiku-5-5": Price(input: 0.10, output: 0.50, cacheRead: 0.01),
+            "claude-sonnet-5-5": Price(input: 2.00, output: 10.00, cacheRead: 0.10),
+            "claude-opus-5-5": Price(input: 4.00, output: 20.00, cacheRead: 0.20),
+        ]
     }
 
     struct Model: Identifiable {
@@ -28,23 +83,35 @@ final class DirectClaudeClient {
     }
 
     static let models: [Model] = [
-        Model(id: "claude-opus-5-5", name: "Claude Opus 5.5", hint: "Default – smartest, about 1–3 cents per question"),
-        Model(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", hint: "faster, about half the price"),
-        Model(id: "claude-haiku-5-5", name: "Claude Haiku 5.5", hint: "fastest and cheapest"),
+        Model(id: "claude-haiku-5-5", name: "Claude Haiku 5.5", hint: "Default – fastest and cheapest, a fraction of a cent per question"),
+        Model(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", hint: "smarter, about 20x the price of Haiku"),
+        Model(id: "claude-opus-5-5", name: "Claude Opus 5.5", hint: "smartest, about 1–3 cents per question"),
     ]
-    nonisolated static let defaultModel = "claude-opus-5-5"
+    nonisolated static let defaultModel = "claude-haiku-5-5"
 
     private let endpoint = URL(string: "https://api.anthropic.com/v1/messages")
     private let apiVersion = "2023-06-01"
     /// Server-side fallback models when safety filters refuse
     private let fallbackBeta = "server-side-fallback-2026-07-01"
-    private let maxTokens = 16_000
-    private let maxUserTurns = 8
+    /// Cap for a normal spoken answer. Thinking counts against it too (adaptive thinking is on by default
+    /// on the current models), so not lower – a cap that is too tight cuts answers off mid-sentence.
+    /// Only generated tokens are billed, the cap itself costs nothing.
+    private let maxTokens = 2_048
+    /// Rounds after a tool result (e.g. summarizing web search results) get more room
+    private let maxTokensAfterTool = 4_096
+    /// After this many questions a fresh history begins (with a short text recap) …
+    private let maxUserTurns = 4
+    /// … and sooner once a photo is in it, so old photos are not sent again and again
+    private let maxUserTurnsWithPhoto = 2
     private let maxToolRounds = 6
-    private let maxImageEdge: CGFloat = 1280
+    /// Long edge for photos sent to Claude – enough for labels, price tags and logos; fewer image tokens
+    private let maxImageEdge: CGFloat = 1024
+    private let jpegQuality: CGFloat = 0.7
 
     private var history: [[String: Any]] = []
     private var userTurns = 0
+    /// The current history contains at least one photo
+    private var historyHasPhoto = false
     private var lastModeId: String?
     /// Short recap for the next fresh history (text only, no thinking blocks)
     private var recap: [(question: String, answer: String)] = []
@@ -56,6 +123,7 @@ final class DirectClaudeClient {
     func reset() {
         history.removeAll()
         userTurns = 0
+        historyHasPhoto = false
         lastModeId = nil
         recap.removeAll()
     }
@@ -69,7 +137,8 @@ final class DirectClaudeClient {
         guard !apiKey.isEmpty else { throw DirectError.missingKey }
 
         let signature = "\(config.directModel)|\(config.webSearchEnabled)|\(memory != nil)"
-        if signature != sessionSignature || userTurns >= maxUserTurns {
+        let turnLimit = historyHasPhoto ? maxUserTurnsWithPhoto : maxUserTurns
+        if signature != sessionSignature || userTurns >= turnLimit {
             startFreshSession(signature: signature)
         }
 
@@ -93,6 +162,7 @@ final class DirectClaudeClient {
         let summary = recap.map { "User: \($0.question)\nClaude: \($0.answer)" }.joined(separator: "\n")
         history.removeAll()
         userTurns = 0
+        historyHasPhoto = false
         lastModeId = nil
         knownMemory = nil
         sessionSignature = signature
@@ -111,6 +181,7 @@ final class DirectClaudeClient {
     private func userContent(_ question: String, image: Data?, mode: VisionMode, memory: [String]?) -> [[String: Any]] {
         var content: [[String: Any]] = []
         if let image, let jpeg = downscaled(image) {
+            historyHasPhoto = true
             content.append([
                 "type": "image",
                 "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()],
@@ -139,9 +210,13 @@ final class DirectClaudeClient {
     private func runLoop(apiKey: String, config: ClaudeConfig, memory: Bool, executeTool: ToolExecutor) async throws -> Answer {
         var toolsUsed: [String] = []
         var collected: [String] = []
+        var usage = Usage()
+        var afterTool = false
 
         for _ in 0..<maxToolRounds {
-            let response = try await send(apiKey: apiKey, config: config, memory: memory)
+            let response = try await send(apiKey: apiKey, config: config, memory: memory,
+                                          maxTokens: afterTool ? maxTokensAfterTool : maxTokens)
+            usage.add(response["usage"] as? [String: Any])
             let content = response["content"] as? [[String: Any]] ?? []
             let stopReason = response["stop_reason"] as? String ?? ""
             // Append the response unchanged (including thinking and fallback blocks)
@@ -150,7 +225,7 @@ final class DirectClaudeClient {
             if stopReason == "refusal" {
                 history.removeAll()
                 userTurns = maxUserTurns
-                return Answer(text: "Sorry, I can't help with that.", toolsUsed: toolsUsed)
+                return Answer(text: "Sorry, I can't help with that.", toolsUsed: toolsUsed, usage: usage)
             }
 
             collected += content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
@@ -164,20 +239,28 @@ final class DirectClaudeClient {
                     let name = call["name"] as? String ?? ""
                     let input = call["input"] as? [String: Any] ?? [:]
                     toolsUsed.append(name)
-                    let output = await executeTool(name, input)
+                    var output = await executeTool(name, input)
+                    if let photo = output.imageJPEG {
+                        // Photos from take_photo are downscaled like attached ones (fewer image tokens)
+                        output.imageJPEG = downscaled(photo) ?? photo
+                        historyHasPhoto = true
+                    }
                     results.append(Self.toolResult(id: id, output: output))
                 }
+                afterTool = true
                 // All results in ONE user message
                 history.append(["role": "user", "content": results])
             case "pause_turn":
+                afterTool = true
                 continue // Server tool (web search) needs another round
             default:
                 let text = collected.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                return Answer(text: text.isEmpty ? "Done." : text, toolsUsed: toolsUsed)
+                return Answer(text: text.isEmpty ? "Done." : text, toolsUsed: toolsUsed, usage: usage)
             }
         }
         let text = collected.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return Answer(text: text.isEmpty ? "That took too many steps – please ask more simply." : text, toolsUsed: toolsUsed)
+        return Answer(text: text.isEmpty ? "That took too many steps – please ask more simply." : text,
+                      toolsUsed: toolsUsed, usage: usage)
     }
 
     private static func toolResult(id: String, output: ToolOutput) -> [String: Any] {
@@ -194,7 +277,7 @@ final class DirectClaudeClient {
 
     // MARK: - HTTP
 
-    private func send(apiKey: String, config: ClaudeConfig, memory: Bool) async throws -> [String: Any] {
+    private func send(apiKey: String, config: ClaudeConfig, memory: Bool, maxTokens: Int) async throws -> [String: Any] {
         guard let endpoint else { throw DirectError.badResponse(0) }
         let usesFallback = config.directModel != "claude-haiku-5-5" // Haiku has no server-side fallback models
         var body: [String: Any] = [
@@ -205,7 +288,9 @@ final class DirectClaudeClient {
             "messages": history,
             // Voice assistant: fast, short answers
             "output_config": ["effort": "low"],
-            // Automatic prompt caching: the repeated history costs only a fraction
+            // Automatic prompt caching: the repeated history costs only a fraction. Order on the wire is
+            // tools → system → messages; tools and system prompt never change within a history and the
+            // changing parts (time, memory, mode, question) are only in the newest user message.
             "cache_control": ["type": "ephemeral"],
         ]
         if usesFallback { body["fallbacks"] = "default" }
@@ -240,7 +325,9 @@ final class DirectClaudeClient {
 
     // MARK: - Images
 
-    /// Downscales to max. 1280 px long edge – saves image tokens (cost), sufficient for text and details
+    /// Downscales to max. 1024 px long edge at JPEG quality 0.7 – saves image tokens (cost) and upload time.
+    /// Claude itself works on at most about 1568 px; 1024 px still shows price tags and labels from a normal
+    /// distance – for tiny print Claude can take a fresh photo closer up.
     private func downscaled(_ jpeg: Data) -> Data? {
         guard let image = UIImage(data: jpeg) else { return nil }
         let longEdge = max(image.size.width, image.size.height)
@@ -252,7 +339,7 @@ final class DirectClaudeClient {
         let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: size))
         }
-        return resized.jpegData(compressionQuality: 0.8)
+        return resized.jpegData(compressionQuality: jpegQuality)
     }
 
     // MARK: - Prompt and tools (unchanged during a history)

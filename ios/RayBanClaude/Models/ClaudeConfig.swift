@@ -53,6 +53,12 @@ struct ClaudeConfig: Codable, Equatable {
     /// Glasses gestures: double tap = listen, capture button = "What do you see?" (keeps the session open).
     /// Off by default – experimental until tested on real glasses.
     var glassesGestures: Bool = false
+    /// Bluetooth audio setup for the glasses – Standard keeps the old behaviour
+    var voiceQuality: VoiceQuality = .standard
+    /// Engine for answers the iPhone speaks itself
+    var voiceEngine: VoiceEngine = .kokoro
+    var kokoroVoice: String = KokoroVoiceOption.defaultId
+    var kokoroSpeed: Double = 1.0
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -80,7 +86,7 @@ struct ClaudeConfig: Codable, Equatable {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
-        case glassesGestures
+        case glassesGestures, voiceQuality, voiceEngine, kokoroVoice, kokoroSpeed
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -140,12 +146,24 @@ struct ClaudeConfig: Codable, Equatable {
         KeychainStore.set(anthropicAPIKey, for: .anthropicAPIKey)
     }
 
+    /// Was the voice engine ever saved? (false for configs from before version 2.2)
+    private static var hasStoredVoiceEngine: Bool {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return json[CodingKeys.voiceEngine.rawValue] != nil
+    }
+
     static func load() -> ClaudeConfig {
         var config = UserDefaults.standard.data(forKey: storageKey)
             .flatMap { try? JSONDecoder().decode(ClaudeConfig.self, from: $0) } ?? ClaudeConfig()
         config.channelToken = KeychainStore.get(.channelToken)
         config.elevenLabsAPIKey = KeychainStore.get(.elevenLabsAPIKey)
         config.anthropicAPIKey = KeychainStore.get(.anthropicAPIKey)
+        // Before the voice engine setting existed, a stored ElevenLabs key meant "use ElevenLabs" –
+        // keep that for people who update (the key only lives in the Keychain, hence here).
+        if !hasStoredVoiceEngine && !config.elevenLabsAPIKey.isEmpty {
+            config.voiceEngine = .elevenLabs
+        }
         return config
     }
 }
@@ -172,5 +190,9 @@ extension ClaudeConfig {
         listenWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .listenWhenLocked) ?? defaults.listenWhenLocked
         keepScreenOn = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOn) ?? defaults.keepScreenOn
         glassesGestures = try c.decodeIfPresent(Bool.self, forKey: .glassesGestures) ?? defaults.glassesGestures
+        voiceQuality = (try? c.decodeIfPresent(VoiceQuality.self, forKey: .voiceQuality)) ?? defaults.voiceQuality
+        voiceEngine = (try? c.decodeIfPresent(VoiceEngine.self, forKey: .voiceEngine)) ?? defaults.voiceEngine
+        kokoroVoice = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) ?? defaults.kokoroVoice
+        kokoroSpeed = try c.decodeIfPresent(Double.self, forKey: .kokoroSpeed) ?? defaults.kokoroSpeed
     }
 }

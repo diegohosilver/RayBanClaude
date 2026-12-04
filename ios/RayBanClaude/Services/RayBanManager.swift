@@ -65,7 +65,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     // MARK: SDK objects
 
-    private var deviceSession: DeviceSession?
+    private var deviceSession: DeviceSession? {
+        // The experimental voice quality must not reconfigure audio while a glasses session is open
+        didSet { AudioSessionManager.shared.glassesSessionOpen = deviceSession != nil }
+    }
     private var camera: Camera?
     private var inputs: Inputs?
     private let sessionTokens = ListenerTokenBag()

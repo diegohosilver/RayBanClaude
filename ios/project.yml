@@ -15,6 +15,11 @@ packages:
   meta-wearables-dat-ios:
     url: https://github.com/facebook/meta-wearables-dat-ios
     from: "1.0.1"        # officially supports Ray-Ban Meta Gen 1 and Gen 2
+  FluidAudio:
+    # Kokoro-82M text-to-speech on the iPhone (CoreML). The model is NOT bundled –
+    # the app downloads it on first use (Settings → Voice), so the IPA stays small.
+    url: https://github.com/FluidInference/FluidAudio
+    from: "0.18.5"
 
 targets:
   RayBanClaude:
@@ -30,14 +35,16 @@ targets:
       # Experimental (developer mode/beta channel only): touchpad and button gestures of the glasses
       - package: meta-wearables-dat-ios
         product: MWDATInputs
+      - package: FluidAudio
+        product: FluidAudio
     settings:
       base:
         INFOPLIST_FILE: RayBanClaude/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         PRODUCT_BUNDLE_IDENTIFIER: $(RAYBANCLAUDE_BUNDLE_ID)
         PRODUCT_NAME: RayBanClaude
-        MARKETING_VERSION: "2.1.0"
-        CURRENT_PROJECT_VERSION: "12"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "13"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
